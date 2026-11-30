@@ -5,6 +5,8 @@
 
 ### Bug Fixes
 
+- Keep the old listeners, workers and pidfile when a SIGHUP reload cannot
+  bind a new address; the master no longer exits when the new port is in use.
 - ASGI: serve the next request on a kept-alive HTTP/1.1 connection as soon as
   the previous response is complete. It used to wait until the application
   returned, so a background task (Starlette, FastAPI) held up every request

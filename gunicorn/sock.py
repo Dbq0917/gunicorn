@@ -177,13 +177,15 @@ def _sock_type(addr):
     return sock_type
 
 
-def create_sockets(conf, log, fds=None):
+def create_sockets(conf, log, fds=None, *, raise_on_error=False):
     """
     Create a new socket for the configured addresses or file descriptors.
 
     If a configured address is a tuple then a TCP socket is created.
     If it is a string, a Unix socket is created. Otherwise, a TypeError is
-    raised.
+    raised. With ``raise_on_error`` a bind failure raises the original
+    ``OSError`` after closing the sockets created by this call, instead of
+    retrying and exiting the process.
     """
     listeners = []
 
@@ -217,7 +219,8 @@ def create_sockets(conf, log, fds=None):
     for addr in laddr:
         sock_type = _sock_type(addr)
         sock = None
-        for i in range(5):
+        attempts = 1 if raise_on_error else 5
+        for i in range(attempts):
             try:
                 sock = sock_type(addr, conf, log)
             except OSError as e:
@@ -227,7 +230,11 @@ def create_sockets(conf, log, fds=None):
                     log.error("Invalid address: %s", str(addr))
                 msg = "connection to {addr} failed: {error}"
                 log.error(msg.format(addr=str(addr), error=str(e)))
-                if i < 5:
+                if raise_on_error:
+                    # Do not leak sockets bound before the failure.
+                    close_sockets(listeners)
+                    raise
+                if i < attempts:
                     log.debug("Retrying in 1 second.")
                     time.sleep(1)
             else:

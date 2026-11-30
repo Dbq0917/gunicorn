@@ -61,6 +61,7 @@ class Arbiter:
         self.SIG_QUEUE = queue.SimpleQueue()
 
         self.setup(app)
+        self._listener_address = self.cfg.address
 
         self.pidfile = None
         self.systemd = False
@@ -203,6 +204,7 @@ class Arbiter:
             if not (self.cfg.reuse_port and hasattr(socket, 'SO_REUSEPORT')):
                 self.LISTENERS = sock.create_sockets(self.cfg, self.log, fds)
 
+        self._listener_address = self.cfg.address
         listeners_str = ",".join([str(lnr) for lnr in self.LISTENERS])
         self.log.debug("Arbiter booted")
         self.log.info("Listening at: %s (%s)", listeners_str, self.pid)
@@ -531,7 +533,8 @@ class Arbiter:
         # Track reload stats
         self._stats['reloads'] += 1
 
-        old_address = self.cfg.address
+        old_address = self._listener_address
+        old_listeners = self.LISTENERS
 
         # reset old environment
         for k in self.cfg.env:
@@ -553,14 +556,24 @@ class Arbiter:
         # reopen log files
         self.log.reopen_files()
 
-        # do we need to change listener ?
+        # do we need to change listener? bind the new sockets first, then
+        # replace the old ones, so a failed bind leaves the old listeners
+        # and workers serving.
         if old_address != self.cfg.address:
-            # close all listeners
-            for lnr in self.LISTENERS:
+            try:
+                new_listeners = sock.create_sockets(
+                    self.cfg, self.log, raise_on_error=True)
+            except (Exception, SystemExit) as exc:
+                self.log.error(
+                    "Failed to bind new listeners, keeping the old ones: %s",
+                    exc)
+                return
+
+            self.LISTENERS = new_listeners
+            self._listener_address = self.cfg.address
+            for lnr in old_listeners:
                 lnr.close()
-            # init new listeners
-            self.LISTENERS = sock.create_sockets(self.cfg, self.log)
-            listeners_str = ",".join([str(lnr) for lnr in self.LISTENERS])
+            listeners_str = ",".join([str(lnr) for lnr in new_listeners])
             self.log.info("Listening at: %s", listeners_str)
 
         # do some actions on reload

@@ -2,9 +2,11 @@
 # This file is part of gunicorn released under the MIT license.
 # See the NOTICE for more information.
 
+import errno
 import os
 import signal
 import logging
+import socket
 from unittest import mock
 
 import pytest
@@ -645,6 +647,72 @@ class TestSighupReload:
         arbiter.reload()
 
         mock_manage.assert_called_once()
+
+    @mock.patch('gunicorn.arbiter.Arbiter.spawn_worker')
+    @mock.patch('gunicorn.arbiter.Arbiter.manage_workers')
+    def test_reload_keeps_old_listener_when_new_port_in_use(
+            self, mock_manage, mock_spawn):
+        """A bind failure on reload keeps the old listeners and workers."""
+        old_listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        old_listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        old_listener.bind(('127.0.0.1', 0))
+        old_listener.listen(1)
+        old_port = old_listener.getsockname()[1]
+
+        occupied = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        occupied.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        occupied.bind(('127.0.0.1', 0))
+        occupied.listen(1)
+        new_port = occupied.getsockname()[1]
+
+        try:
+            app = ReloadableConfigApplication()
+            app.settings_override = {
+                'bind': [f'127.0.0.1:{old_port}']}
+            arbiter = gunicorn.arbiter.Arbiter(app)
+            arbiter.LISTENERS = [old_listener]
+            arbiter.pidfile = mock.Mock()
+
+            app.settings_override = {
+                'bind': [f'127.0.0.1:{new_port}']}
+
+            with mock.patch.object(arbiter.log, 'error') as mock_error:
+                arbiter.reload()
+
+            assert arbiter.LISTENERS == [old_listener]
+            mock_spawn.assert_not_called()
+            mock_manage.assert_not_called()
+            arbiter.pidfile.unlink.assert_not_called()
+            assert any('keeping the old ones' in str(call)
+                       for call in mock_error.call_args_list)
+
+            with socket.create_connection(
+                    ('127.0.0.1', old_port), timeout=1):
+                with old_listener.accept()[0] as conn:
+                    assert conn.getpeername()
+        finally:
+            old_listener.close()
+            occupied.close()
+
+    @mock.patch('gunicorn.arbiter.Arbiter.spawn_worker')
+    @mock.patch('gunicorn.arbiter.Arbiter.manage_workers')
+    @mock.patch('gunicorn.sock.create_sockets')
+    def test_reload_same_bind_does_not_rebind(
+            self, mock_create_sockets, mock_manage, mock_spawn):
+        """A reload that keeps the bind does not bind it a second time."""
+        app = ReloadableConfigApplication()
+        arbiter = gunicorn.arbiter.Arbiter(app)
+        old_listener = mock.Mock()
+        arbiter.LISTENERS = [old_listener]
+        arbiter.pidfile = None
+        mock_create_sockets.side_effect = OSError(
+            errno.EADDRINUSE, 'Address already in use')
+
+        arbiter.reload()
+
+        mock_create_sockets.assert_not_called()
+        assert arbiter.LISTENERS == [old_listener]
+        old_listener.close.assert_not_called()
 
     @mock.patch('gunicorn.arbiter.Arbiter.spawn_worker')
     @mock.patch('gunicorn.arbiter.Arbiter.manage_workers')
