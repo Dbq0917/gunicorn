@@ -1895,7 +1895,8 @@ This setting only affects the Gthread worker type.
 
 The maximum number of simultaneous clients.
 
-This setting only affects the ``gthread`` and ``gevent`` worker types.
+This setting only affects the ``gthread``, ``gevent`` and ``asgi``
+worker types.
 
 ### `max_requests`
 

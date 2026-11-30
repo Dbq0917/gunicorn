@@ -1231,6 +1231,11 @@ class ASGIProtocol(asyncio.Protocol):
         self._h2c_buffer = None
         self._h2c_cancel_timer()
         self.worker.nr_conns -= 1
+        # A freed slot may let a worker paused at worker_connections
+        # accept again. Only the asyncio worker gates accepts this way.
+        release = getattr(self.worker, '_release_conn_slot', None)
+        if release is not None:
+            release()
 
         # Cancel keepalive timer
         self._cancel_keepalive_timer()

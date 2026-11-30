@@ -58,14 +58,24 @@ class FakeTransport:
 def make_worker(graceful_timeout=1):
     cfg = Config()
     cfg.set("graceful_timeout", graceful_timeout)
-    return types.SimpleNamespace(
+    worker = types.SimpleNamespace(
         cfg=cfg,
         loop=asyncio.get_running_loop(),
         nr_conns=0,
         alive=True,
         log=logging.getLogger("test.asgi.nr_conns"),
         asgi=None,
+        worker_connections=cfg.worker_connections,
+        _accept_tasks=[],
+        _pending_accepts=0,
+        _conn_slot=None,
     )
+    worker._stop_accepting = types.MethodType(
+        ASGIWorker._stop_accepting, worker)
+    worker._release_conn_slot = types.MethodType(
+        ASGIWorker._release_conn_slot, worker)
+    worker._conn_count = types.MethodType(ASGIWorker._conn_count, worker)
+    return worker
 
 
 def open_connection(worker):
@@ -173,7 +183,6 @@ async def test_graceful_shutdown_does_not_wait_out_timeout(caplog):
 
     # Drive the real shutdown loop with the worker state we just produced.
     shutdown = ASGIWorker._shutdown.__get__(worker, ASGIWorker)
-    worker.servers = []
     worker.lifespan = None
     worker._quick_shutdown = False
 
@@ -190,3 +199,29 @@ async def test_graceful_shutdown_does_not_wait_out_timeout(caplog):
         % (elapsed, graceful_timeout, worker.nr_conns, forced or "no warning")
     )
     assert not forced, "forced close of connections that were already gone: %s" % forced
+
+
+@pytest.mark.asyncio
+async def test_connection_close_reopens_accept_slot():
+    """At ``worker_connections`` the worker stops accepting; a close reopens it.
+
+    The gthread worker pauses its listener at the limit; the ASGI worker
+    accepted without bound, so a pile of idle keep-alive connections grew
+    memory and the accept queue without limit. The gate must open again as
+    soon as a connection is counted down.
+    """
+    worker = make_worker()
+    worker.worker_connections = 1
+    worker._conn_slot = asyncio.Event()
+    wait_for_slot = ASGIWorker._wait_for_conn_slot.__get__(worker, ASGIWorker)
+
+    proto = open_connection(worker)
+    assert worker.nr_conns == 1
+
+    pending = asyncio.ensure_future(wait_for_slot())
+    await asyncio.sleep(0)
+    assert not pending.done(), "accepting not paused at worker_connections"
+
+    proto.connection_lost(None)
+    assert worker.nr_conns == 0
+    await asyncio.wait_for(pending, timeout=1)

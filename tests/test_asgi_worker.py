@@ -157,7 +157,7 @@ class TestASGIWorkerInit:
         assert worker.worker_connections == 1000
         assert worker.nr_conns == 0
         assert worker.loop is None
-        assert worker.servers == []
+        assert worker._accept_tasks == []
         assert worker.state == {}
 
     def test_worker_connections_config(self):

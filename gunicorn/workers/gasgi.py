@@ -32,11 +32,15 @@ class ASGIWorker(base.Worker):
         super().__init__(*args, **kwargs)
         self.worker_connections = self.cfg.worker_connections
         self.loop = None
-        self.servers = []
         self.nr_conns = 0
         self.lifespan = None
         self.state = {}  # Shared state for lifespan
         self._quick_shutdown = False  # True for SIGINT/SIGQUIT (immediate), False for SIGTERM (graceful)
+        self._accept_tasks = []
+        # Accepted sockets not yet counted in nr_conns (e.g. the TLS
+        # handshake is still running); they hold a slot too.
+        self._pending_accepts = 0
+        self._conn_slot = None  # asyncio.Event, created in _serve()
 
     @classmethod
     def check_config(cls, cfg, log):
@@ -125,6 +129,7 @@ class ASGIWorker(base.Worker):
     def handle_quit_signal(self):
         """Handle SIGQUIT/SIGINT - immediate shutdown."""
         self._quick_shutdown = True
+        self._stop_accepting()
         if not self.alive:
             # Already shutting down (SIGTERM was sent) - wake up the loop
             return
@@ -133,6 +138,7 @@ class ASGIWorker(base.Worker):
 
     def handle_exit_signal(self):
         """Handle SIGTERM - graceful shutdown."""
+        self._stop_accepting()
         self.alive = False
 
     def handle_usr1_signal(self):
@@ -183,24 +189,20 @@ class ASGIWorker(base.Worker):
                 self.log.debug("ASGI lifespan not supported by app: %s", e)
                 self.lifespan = None
 
-        # Create servers for each listener socket
+        # Accept connections on each listener, gated by worker_connections.
+        self._conn_slot = asyncio.Event()
         ssl_context = self._get_ssl_context()
 
         for sock in self.sockets:
             try:
-                server = await self.loop.create_server(
-                    lambda: ASGIProtocol(self),
-                    sock=sock.sock,
-                    ssl=ssl_context,
-                    reuse_address=True,
-                    start_serving=True,
-                )
-                self.servers.append(server)
+                sock.sock.setblocking(False)
+                self._accept_tasks.append(self.loop.create_task(
+                    self._accept_loop(sock, ssl_context)))
                 self.log.info("ASGI server listening on %s", sock)
             except Exception as e:
                 self.log.error("Failed to create server on %s: %s", sock, e)
 
-        if not self.servers:
+        if not self._accept_tasks:
             self.log.error("No servers could be started")
             return
 
@@ -214,9 +216,6 @@ class ASGIWorker(base.Worker):
                     self.log.info("Parent changed, shutting down: %s", self)
                     break
 
-                # Check connection limit
-                # (Connections are managed by nr_conns in ASGIProtocol)
-
                 await asyncio.sleep(1.0)
 
         except asyncio.CancelledError:
@@ -225,23 +224,73 @@ class ASGIWorker(base.Worker):
         # Graceful shutdown
         await self._shutdown()
 
+    async def _accept_loop(self, sock, ssl_context):
+        """Accept connections on one listener.
+
+        Accepting pauses at ``worker_connections`` and resumes when a
+        connection closes, like the gthread worker: clients beyond the
+        limit wait in the listen backlog instead of being served. A
+        connection counts once however many requests or HTTP/2 streams
+        it carries, and no connection is closed to make room.
+        """
+        while self.alive:
+            await self._wait_for_conn_slot()
+            if not self.alive:
+                break
+            try:
+                client, _addr = await self.loop.sock_accept(sock.sock)
+            except OSError:
+                break
+            client.setblocking(False)
+            self._pending_accepts += 1
+            self.loop.create_task(self._serve_accepted(client, ssl_context))
+
+    async def _wait_for_conn_slot(self):
+        """Wait until a connection slot is free or the worker stops."""
+        while self.alive and self._conn_count() >= self.worker_connections:
+            self._conn_slot.clear()
+            await self._conn_slot.wait()
+
+    def _conn_count(self):
+        # nr_conns goes up in ASGIProtocol.connection_made(); sockets
+        # accepted but not that far yet (a TLS handshake can take a
+        # while) hold a slot too, or a full backlog would sail past the
+        # limit before the loop yields.
+        return self.nr_conns + self._pending_accepts
+
+    def _release_conn_slot(self):
+        """Wake the accept loop when a connection slot may have freed."""
+        if self._conn_slot is not None:
+            self._conn_slot.set()
+
+    async def _serve_accepted(self, client, ssl_context):
+        """Hand an accepted socket to the protocol, then free its slot."""
+        try:
+            await self.loop.connect_accepted_socket(
+                lambda: ASGIProtocol(self), client, ssl=ssl_context)
+        except asyncio.CancelledError:
+            client.close()
+            raise
+        except OSError as e:
+            self.log.debug("Connection setup failed: %s", e)
+            client.close()
+        finally:
+            self._pending_accepts -= 1
+            self._release_conn_slot()
+
+    def _stop_accepting(self):
+        """Stop accepting new connections, at shutdown or right away."""
+        for task in self._accept_tasks:
+            task.cancel()
+        self._accept_tasks.clear()
+
     async def _shutdown(self):
         """Perform graceful shutdown."""
         self.log.info("Worker shutting down...")
 
-        # Stop accepting new connections
-        for server in self.servers:
-            server.close()
-
-        # Wait for servers to close (skip on quick shutdown)
-        if not self._quick_shutdown:
-            for server in self.servers:
-                if self._quick_shutdown:
-                    break
-                try:
-                    await asyncio.wait_for(server.wait_closed(), timeout=0.5)
-                except asyncio.TimeoutError:
-                    pass  # Check _quick_shutdown on next iteration
+        # Stop accepting new connections. The signal handlers already did
+        # this; a parent-death exit lands here without one.
+        self._stop_accepting()
 
         # Wait for in-flight connections (skip on quick shutdown)
         if self.nr_conns > 0 and not self._quick_shutdown:

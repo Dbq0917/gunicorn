@@ -844,7 +844,8 @@ class WorkerConnections(Setting):
     desc = """\
         The maximum number of simultaneous clients.
 
-        This setting only affects the ``gthread`` and ``gevent`` worker types.
+        This setting only affects the ``gthread``, ``gevent`` and ``asgi``
+        worker types.
         """
 
 
